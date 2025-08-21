@@ -19,6 +19,7 @@ import dataclasses
 import json
 import os
 import weakref
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
@@ -55,6 +56,7 @@ class STTOptions:
     smart_format: bool
     no_delay: bool
     endpointing_ms: int
+    enable_diarization: bool
     filler_words: bool
     sample_rate: int
     num_channels: int
@@ -80,6 +82,7 @@ class STT(stt.STT):
         sample_rate: int = 16000,
         no_delay: bool = True,
         endpointing_ms: int = 25,
+        enable_diarization: bool = False,
         # enable filler words by default to improve turn detector accuracy
         filler_words: bool = True,
         keywords: NotGivenOr[list[tuple[str, float]]] = NOT_GIVEN,
@@ -127,7 +130,9 @@ class STT(stt.STT):
         """  # noqa: E501
 
         super().__init__(
-            capabilities=stt.STTCapabilities(streaming=True, interim_results=interim_results)
+            capabilities=stt.STTCapabilities(
+                streaming=True, interim_results=interim_results, diarization=enable_diarization
+            )
         )
 
         deepgram_api_key = api_key if is_given(api_key) else os.environ.get("DEEPGRAM_API_KEY")
@@ -147,6 +152,7 @@ class STT(stt.STT):
             smart_format=smart_format,
             no_delay=no_delay,
             endpointing_ms=endpointing_ms,
+            enable_diarization=enable_diarization,
             filler_words=filler_words,
             sample_rate=sample_rate,
             num_channels=1,
@@ -185,6 +191,9 @@ class STT(stt.STT):
             "profanity_filter": config.profanity_filter,
             "numerals": config.numerals,
         }
+        if config.enable_diarization:
+            logger.warning("speaker diarization is not supported in non-streaming mode, ignoring")
+
         if config.language:
             recognize_config["language"] = config.language
 
@@ -248,6 +257,7 @@ class STT(stt.STT):
         sample_rate: NotGivenOr[int] = NOT_GIVEN,
         no_delay: NotGivenOr[bool] = NOT_GIVEN,
         endpointing_ms: NotGivenOr[int] = NOT_GIVEN,
+        enable_diarization: NotGivenOr[bool] = NOT_GIVEN,
         filler_words: NotGivenOr[bool] = NOT_GIVEN,
         keywords: NotGivenOr[list[tuple[str, float]]] = NOT_GIVEN,
         keyterms: NotGivenOr[list[str]] = NOT_GIVEN,
@@ -273,6 +283,8 @@ class STT(stt.STT):
             self._opts.no_delay = no_delay
         if is_given(endpointing_ms):
             self._opts.endpointing_ms = endpointing_ms
+        if is_given(enable_diarization):
+            self._opts.enable_diarization = enable_diarization
         if is_given(filler_words):
             self._opts.filler_words = filler_words
         if is_given(keywords):
@@ -368,6 +380,7 @@ class SpeechStream(stt.SpeechStream):
         sample_rate: NotGivenOr[int] = NOT_GIVEN,
         no_delay: NotGivenOr[bool] = NOT_GIVEN,
         endpointing_ms: NotGivenOr[int] = NOT_GIVEN,
+        enable_diarization: NotGivenOr[bool] = NOT_GIVEN,
         filler_words: NotGivenOr[bool] = NOT_GIVEN,
         keywords: NotGivenOr[list[tuple[str, float]]] = NOT_GIVEN,
         keyterms: NotGivenOr[list[str]] = NOT_GIVEN,
@@ -393,6 +406,8 @@ class SpeechStream(stt.SpeechStream):
             self._opts.no_delay = no_delay
         if is_given(endpointing_ms):
             self._opts.endpointing_ms = endpointing_ms
+        if is_given(enable_diarization):
+            self._opts.enable_diarization = enable_diarization
         if is_given(filler_words):
             self._opts.filler_words = filler_words
         if is_given(keywords):
@@ -538,6 +553,7 @@ class SpeechStream(stt.SpeechStream):
             "profanity_filter": self._opts.profanity_filter,
             "numerals": self._opts.numerals,
             "mip_opt_out": self._opts.mip_opt_out,
+            "diarize": self._opts.enable_diarization,
         }
         if self._opts.keywords:
             live_config["keywords"] = self._opts.keywords
@@ -641,12 +657,15 @@ def live_transcription_to_speech_data(language: str, data: dict) -> list[stt.Spe
 
     speech_data = []
     for alt in dg_alts:
+        speakers = [word["speaker"] for word in alt["words"] if "speaker" in word]
+        speaker = Counter(speakers).most_common(1)[0][0] if speakers else None
         sd = stt.SpeechData(
             language=language,
             start_time=alt["words"][0]["start"] if alt["words"] else 0,
             end_time=alt["words"][-1]["end"] if alt["words"] else 0,
             confidence=alt["confidence"],
             text=alt["transcript"],
+            speaker_id=f"S{speaker}" if speaker is not None else None,
         )
         if language == "multi" and "languages" in alt:
             sd.language = alt["languages"][0]  # TODO: handle multiple languages
@@ -660,12 +679,12 @@ def prerecorded_transcription_to_speech_event(
 ) -> stt.SpeechEvent:
     # We only support one channel for now
     request_id = data["metadata"]["request_id"]
-    channel = data["results"]["channels"][0]
+    channel: dict = data["results"]["channels"][0]
     dg_alts = channel["alternatives"]
 
     # Use the detected language if enabled
     # https://developers.deepgram.com/docs/language-detection
-    detected_language = channel.get("detected_language")
+    detected_language = channel.get("detected_language", "")
 
     return stt.SpeechEvent(
         request_id=request_id,
